@@ -1,0 +1,94 @@
+"""Minimal client for the Arbox public API (v3).
+
+Auth: the business API key (Arbox -> Settings -> Business Information), sent in the `apiKey` header.
+The key is read from ARBOX_API_KEY in the project's .env file.
+"""
+from __future__ import annotations
+
+import os
+from datetime import date, timedelta
+from typing import Any, Iterator
+
+import requests
+from dotenv import load_dotenv
+
+BASE_URL = "https://arboxserver.arboxapp.com/api/public/v3"
+
+
+class ArboxError(RuntimeError):
+    pass
+
+
+class ArboxClient:
+    def __init__(self, api_key: str | None = None, timeout: float = 60):
+        load_dotenv()
+        self.api_key = api_key or os.environ.get("ARBOX_API_KEY")
+        if not self.api_key:
+            raise ArboxError("ARBOX_API_KEY is missing (put it in .env)")
+        self.timeout = timeout
+        self.session = requests.Session()
+        self.session.headers.update({"apiKey": self.api_key, "Accept": "application/json"})
+
+    def _get(self, path: str, params: dict[str, Any] | None = None) -> dict:
+        r = self.session.get(f"{BASE_URL}/{path.lstrip('/')}", params=params, timeout=self.timeout)
+        try:
+            body = r.json()
+        except ValueError:
+            raise ArboxError(f"{r.status_code} non-JSON response from {path}: {r.text[:200]}")
+        if r.status_code != 200:
+            raise ArboxError(f"{r.status_code} from {path}: {body.get('error') or body.get('message')}")
+        return body
+
+    def get_all(self, path: str, params: dict[str, Any] | None = None) -> list[dict]:
+        """Fetch every page (Arbox returns 200 rows per page)."""
+        return list(self.iter_pages(path, params))
+
+    def iter_pages(self, path: str, params: dict[str, Any] | None = None) -> Iterator[dict]:
+        page = 1
+        while True:
+            body = self._get(path, {**(params or {}), "page": page})
+            yield from body.get("data") or []
+            pagination = (body.get("extra") or {}).get("pagination") or {}
+            if not pagination.get("next_page_url"):
+                return
+            page += 1
+
+    # --- convenience wrappers -------------------------------------------------
+
+    def users(self) -> list[dict]:
+        return self.get_all("users")
+
+    def leads(self) -> list[dict]:
+        return self.get_all("leads")
+
+    def locations(self) -> list[dict]:
+        return self.get_all("locations")
+
+    def membership_types(self) -> list[dict]:
+        return self.get_all("membershipTypes")
+
+    def user_memberships(self) -> list[dict]:
+        return self.get_all("users/memberships")
+
+    def schedule(self, from_date: date, to_date: date) -> list[dict]:
+        return self._by_week("schedule", from_date, to_date, "from_date", "to_date")
+
+    def tasks(self, from_date: date, to_date: date) -> list[dict]:
+        # Arbox limits tasks to a 7-day range per request.
+        return self._by_week("tasks", from_date, to_date, "from_date", "to_date")
+
+    def report(self, name: str, from_date: date | None = None, to_date: date | None = None) -> list[dict]:
+        """e.g. salesReport, bookingsReport, activeMembersReport, debtReport, entranceReport."""
+        params = {}
+        if from_date and to_date:
+            params = {"fromDate": from_date.isoformat(), "toDate": to_date.isoformat()}
+        return self.get_all(f"reports/{name}", params)
+
+    def _by_week(self, path: str, start: date, end: date, from_key: str, to_key: str) -> list[dict]:
+        rows: list[dict] = []
+        cur = start
+        while cur <= end:
+            chunk_end = min(cur + timedelta(days=6), end)
+            rows += self.get_all(path, {from_key: cur.isoformat(), to_key: chunk_end.isoformat()})
+            cur = chunk_end + timedelta(days=1)
+        return rows

@@ -1,0 +1,59 @@
+name: Publish dashboard
+
+on:
+  schedule:
+    # Every hour 04:00–20:00 UTC = roughly 06:00–22:00 (winter) / 07:00–23:00 (summer) Israel time.
+    - cron: "0 4-20 * * *"
+  workflow_dispatch: # "Run workflow" button for an immediate refresh
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Jerusalem # so "today" and the "updated at" time are Israel time
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # The repository is public, so nothing about clients may reach the logs: output is discarded.
+      - name: Build dashboard from Arbox
+        env:
+          ARBOX_API_KEY: ${{ secrets.ARBOX_API_KEY }}
+        run: python generate_dashboard.py > /dev/null
+
+      # Only the encrypted page is published; the plain one never leaves this runner.
+      - name: Encrypt with password
+        env:
+          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
+        run: python protect.py output/dashboard.html site/index.html > /dev/null
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

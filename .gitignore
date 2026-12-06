@@ -1,0 +1,10 @@
+# secrets and client data never go to git
+.env
+output/
+site/
+
+# local environment
+.venv/
+__pycache__/
+.idea/
+.claude/
