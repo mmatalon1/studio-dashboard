@@ -29,12 +29,12 @@ BUCKETS = [
     ("week", "הפסיקו להגיע בשבוע האחרון", 7, 14, True),
 ]  # members absent fewer days than the smallest bucket aren't shown
 
-# Class attendance report
-LOOKBACK_DAYS = 90      # "last 3 months"
-LOW_AVG = 6             # flag classes averaging fewer participants than this
-MIN_SESSIONS = 4        # a time slot needs at least this many sessions to count as a recurring class
-ACTIVE_WITHIN_DAYS = 14  # and must have run within this many days (still on the schedule)
 HEBREW_DAYS = ["ראשון", "שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת"]
+
+# Monthly attendance report (studio classes only, Zoom excluded)
+MONTHLY_FROM = date(2026, 1, 1)
+MONTHLY_MIN_SLOT_SESSIONS = 4  # "by day & time" view: skip one-off sessions
+HEBREW_MONTHS_SHORT = ["ינו׳", "פבר׳", "מרץ", "אפר׳", "מאי", "יוני", "יולי", "אוג׳", "ספט׳", "אוק׳", "נוב׳", "דצמ׳"]
 
 HEBREW_MONTHS = ["ינואר", "פברואר", "מרץ", "אפריל", "מאי", "יוני",
                  "יולי", "אוגוסט", "ספטמבר", "אוקטובר", "נובמבר", "דצמבר"]
@@ -132,50 +132,75 @@ def class_name(raw: str | None) -> str:
     return clean(re.sub(r"\*?\s*מגבת חובה\s*\*?", " ", raw or "")).strip("* ")
 
 
-def class_attendance(sessions: list[dict], bookings: list[dict], today: date) -> list[dict]:
-    """Average participants per recurring class (same weekday + start time + class) over LOOKBACK_DAYS.
+def type_name(raw: str | None) -> str:
+    """Class type: also drops Kangoo's shoe-size split ('Kangoo מידות 36-38' -> 'Kangoo')."""
+    return clean(re.sub(r"מידות\s*[\d\-–]+", " ", class_name(raw)))
 
-    Participants = bookings. Check-in isn't marked consistently at the studio, so it isn't used.
-    Sessions with nobody booked count as 0.
+
+def merge_sessions(sessions: list[dict], bookings: list[dict], today: date) -> list[dict]:
+    """One row per class actually held: date, start, class type, participants (= bookings).
+
+    Check-in isn't marked consistently at the studio, so bookings are the attendance measure.
+    Sessions with nobody booked count as 0. Sessions of the same type at the same date and time
+    (Kangoo's two shoe-size lists) are one class in the room, so they're merged and summed.
     """
     booked: dict[tuple, int] = {}
     for b in bookings:
         k = (b["date"], b["time"][:5], clean(b["class_name"]))
         booked[k] = booked.get(k, 0) + 1
 
-    slots: dict[tuple, list[dict]] = {}
+    merged: dict[tuple, dict] = {}
     for s in sessions:
         d = date.fromisoformat(s["date"])
         if d > today:
             continue
         start = s["start_time"][:5]
-        weekday = (d.weekday() + 1) % 7  # 0 = Sunday
-        slots.setdefault((weekday, start, class_name(s["session_name"])), []).append({
-            "date": d,
-            "count": booked.get((s["date"], start, clean(s["session_name"])), 0),
-            "cap": s.get("max_participants") or 0,
-            "coach": ((s.get("staff_member") or {}).get("name") or "").strip(),
+        name = type_name(s["session_name"])
+        row = merged.setdefault((s["date"], start, name), {
+            "date": d, "start": start, "name": name, "count": 0, "cap": 0, "coach": "",
+            "zoom": "zoom" in name.lower() or "זום" in name,
         })
+        row["count"] += booked.get((s["date"], start, clean(s["session_name"])), 0)
+        row["cap"] += s.get("max_participants") or 0
+        row["coach"] = row["coach"] or ((s.get("staff_member") or {}).get("name") or "").strip()
+    return list(merged.values())
 
-    rows = []
-    for (weekday, start, name), runs in slots.items():
-        last = max(r["date"] for r in runs)
-        if len(runs) < MIN_SESSIONS or (today - last).days > ACTIVE_WITHIN_DAYS:
+
+def monthly_attendance(classes: list[dict], today: date) -> dict:
+    """Average participants per class, per calendar month since MONTHLY_FROM. Zoom classes excluded."""
+    months: list[tuple[int, int]] = []
+    y, m = MONTHLY_FROM.year, MONTHLY_FROM.month
+    while (y, m) <= (today.year, today.month):
+        months.append((y, m))
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+    def summarize(groups: dict) -> dict:
+        return {k: {mo: (sum(v) / len(v), len(v)) for mo, v in by_month.items()} for k, by_month in groups.items()}
+
+    overall: dict[tuple, list[int]] = {}
+    by_type: dict[str, dict[tuple, list[int]]] = {}
+    by_slot: dict[tuple, dict[tuple, list[int]]] = {}
+    for c in classes:
+        mo = (c["date"].year, c["date"].month)
+        if c["zoom"] or c["date"] < MONTHLY_FROM or mo not in months:
             continue
-        avg = sum(r["count"] for r in runs) / len(runs)
-        recent = [r["count"] for r in runs if (today - r["date"]).days < 28]
-        cap = max(r["cap"] for r in runs)
-        coaches = [r["coach"] for r in sorted(runs, key=lambda r: r["date"]) if r["coach"]]
-        rows.append({
-            "weekday": weekday, "start": start, "name": name,
-            "sessions": len(runs), "avg": avg,
-            "recent_avg": sum(recent) / len(recent) if recent else None,
-            "cap": cap, "fill": avg / cap if cap else None,
-            "coach": coaches[-1] if coaches else "",
-            "zoom": "zoom" in name.lower(),
-        })
-    rows.sort(key=lambda r: (r["avg"], r["weekday"], r["start"]))
-    return rows
+        overall.setdefault(mo, []).append(c["count"])
+        by_type.setdefault(c["name"], {}).setdefault(mo, []).append(c["count"])
+        weekday = (c["date"].weekday() + 1) % 7
+        by_slot.setdefault((weekday, c["start"], c["name"]), {}).setdefault(mo, []).append(c["count"])
+
+    types = summarize(by_type)
+    slots = {k: v for k, v in summarize(by_slot).items()
+             if sum(n for _, n in v.values()) >= MONTHLY_MIN_SLOT_SESSIONS}
+    return {
+        "months": months,
+        "overall": {mo: (sum(v) / len(v), len(v)) for mo, v in overall.items()},
+        # Most-held classes first.
+        "types": sorted(types.items(), key=lambda kv: -sum(n for _, n in kv[1].values())),
+        "slots": sorted(slots.items(), key=lambda kv: kv[0]),
+        # The current month is still running unless today is its last day.
+        "partial": (today.year, today.month) if (today + timedelta(days=1)).month == today.month else None,
+    }
 
 
 def safe_replace_year(d: date, year: int) -> date:
@@ -395,71 +420,87 @@ def render_birthdays(rows: list[dict], total_active: int, today: date) -> str:
 
 # --- class attendance tab -------------------------------------------------------
 
-def render_class_card(c: dict) -> str:
+def month_name(mo: tuple[int, int], short: bool = False) -> str:
+    return (HEBREW_MONTHS_SHORT if short else HEBREW_MONTHS)[mo[1] - 1]
+
+
+def render_attendance(data: dict, today: date) -> str:
+    """A class picker and, for the picked class, a bar chart of its average participants per month.
+
+    The chart is drawn in the browser from the embedded JSON (the published page needs JavaScript anyway).
+    """
     e = html.escape
-    low = c["avg"] < LOW_AVG
-    level = "crit" if c["avg"] < LOW_AVG / 2 else ("low" if low else "fine")
-    badges = []
-    if c["recent_avg"] is not None:
-        diff = c["recent_avg"] - c["avg"]
-        trend = "up" if diff >= 0.5 else ("down" if diff <= -0.5 else "flat")
-        arrow = {"up": "↑", "down": "↓", "flat": "→"}[trend]
-        badges.append(f'<span class="badge trend-{trend}">4 שבועות אחרונים: {c["recent_avg"]:.1f} {arrow}</span>')
-    fill = f' · תפוסה {c["fill"]:.0%} מתוך {c["cap"]} מקומות' if c["fill"] is not None else ""
-    coach = f' · {e(c["coach"])}' if c["coach"] else ""
-    return f"""
-      <li class="card slot {level}{'' if low else ' above'}">
-        <div class="days"><span class="days-num">{c['avg']:.1f}</span><span class="days-label">בממוצע</span></div>
-        <div class="info">
-          <div class="name">{e(c['name'])}</div>
-          <div class="meta">יום {HEBREW_DAYS[c['weekday']]} {c['start']}{coach}</div>
-          <div class="meta">{c['sessions']} שיעורים ב־3 החודשים האחרונים{fill}</div>
-          {badges_html(badges)}
-        </div>
-      </li>"""
+    months, partial = data["months"], data["partial"]
 
+    def series(sid: str, label: str, by_month: dict) -> dict:
+        return {
+            "id": sid, "label": label,
+            "v": [round(by_month[mo][0], 1) if mo in by_month else None for mo in months],
+            "n": [by_month[mo][1] if mo in by_month else 0 for mo in months],
+        }
 
-def render_attendance(rows: list[dict]) -> str:
-    studio = [r for r in rows if not r["zoom"]]
-    zoom = [r for r in rows if r["zoom"]]
-    low_studio = sum(1 for r in studio if r["avg"] < LOW_AVG)
-    low_zoom = sum(1 for r in zoom if r["avg"] < LOW_AVG)
+    all_series = [series("all", "כל השיעורים בסטודיו", data["overall"])]
+    type_opts = []
+    for i, (name, by_month) in enumerate(data["types"]):
+        all_series.append(series(f"t{i}", name, by_month))
+        type_opts.append(f'<option value="t{i}">{e(name)}</option>')
 
-    def section(key: str, title: str, items: list[dict], n_low: int, note: str = "") -> str:
-        cards = "".join(render_class_card(r) for r in items) or '<li class="empty">אין שיעורים כאן</li>'
-        return f"""
-    <details class="bucket classes" id="c-{key}" open>
-      <summary><span class="dot"></span><h2>{title}</h2><span class="count" data-low="{n_low}" data-all="{len(items)}">{n_low}</span></summary>
-      {f'<p class="hint section-note">{note}</p>' if note else ''}
-      <ul class="list">{cards}</ul>
-    </details>"""
+    day_groups: dict[int, list[str]] = {}
+    for i, ((wd, start, name), by_month) in enumerate(data["slots"]):
+        all_series.append(series(f"s{i}", f"{name} · יום {HEBREW_DAYS[wd]} {start}", by_month))
+        day_groups.setdefault(wd, []).append(f'<option value="s{i}">{start} · {e(name)}</option>')
+    slot_opts = "".join(
+        f'<optgroup label="שיעור קבוע · יום {HEBREW_DAYS[wd]}">{"".join(opts)}</optgroup>'
+        for wd, opts in sorted(day_groups.items())
+    )
+
+    payload = {
+        "months": [month_name(mo, short=True) for mo in months],
+        "monthsFull": [f"{month_name(mo)} {mo[0]}" for mo in months],
+        "partial": months.index(partial) if partial in months else -1,
+        "series": all_series,
+    }
+    payload_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    partial_note = (f'<p class="hint">* {HEBREW_MONTHS[partial[1] - 1]} עדיין לא הסתיים: הנתונים עד {today.strftime("%d.%m")}.</p>'
+                    if partial else "")
 
     return f"""
-  <section class="panel" id="attendance" aria-label="ממוצע הגעה לשיעורים">
+  <section class="panel" id="attendance" aria-label="ממוצע משתתפות בשיעור לפי חודש">
     <div class="bday-head">
-      <h2 class="panel-title">שיעורים עם ממוצע הגעה נמוך</h2>
-      <p class="hint">שיעורים קבועים שממוצע המשתתפות בהם ב־3 החודשים האחרונים הוא פחות מ־{LOW_AVG}.
-        שיעור קבוע = אותו שיעור באותו יום ושעה, לפחות {MIN_SESSIONS} פעמים ב־3 חודשים, ועדיין במערכת.
-        הספירה לפי הרשמות (צ'ק־אין לא מסומן בעקביות).</p>
+      <h2 class="panel-title">ממוצע משתתפות בשיעור, לפי חודש</h2>
+      <p class="hint">בחרי שיעור וראי כמה מתאמנות היו בו בממוצע בכל חודש מאז {HEBREW_MONTHS[MONTHLY_FROM.month - 1]} {MONTHLY_FROM.year}.
+        בלי שיעורי זום. הספירה לפי הרשמות.</p>
     </div>
-    <div class="tools" data-panel="attendance">
-      <div class="chips"><button class="chip" id="show-all-classes" aria-pressed="false">הצגת כל השיעורים ({len(rows)})</button></div>
+
+    <div class="tools picker">
+      <label for="att-pick">שיעור</label>
+      <select id="att-pick">
+        <option value="all">כל השיעורים בסטודיו</option>
+        <optgroup label="סוג שיעור (כל המועדים)">{''.join(type_opts)}</optgroup>
+        {slot_opts}
+      </select>
     </div>
-    {section('studio', 'שיעורים בסטודיו', studio, low_studio)}
-    {section('zoom', 'שיעורי זום', zoom, low_zoom,
-             'בזום כמעט אין הרשמות דרך Arbox, כך שייתכן שהמספרים לא משקפים את ההשתתפות בפועל.')}
+
+    <figure class="chart">
+      <figcaption id="att-title"></figcaption>
+      <div class="bars" id="att-bars" role="img"></div>
+      <p class="chart-sum" id="att-sum"></p>
+    </figure>
+    {partial_note}
+    <p class="hint">"שיעור קבוע" = אותו שיעור באותו יום ושעה, שהתקיים לפחות {MONTHLY_MIN_SLOT_SESSIONS} פעמים.
+      Kangoo נספר כשיעור אחד (שתי רשימות המידות מאוחדות).</p>
+    <script type="application/json" id="att-data">{payload_json}</script>
   </section>"""
 
 
 # --- page -----------------------------------------------------------------------
 
-def render(members: list[dict], active: list[dict], classes: list[dict], location: str,
+def render(members: list[dict], active: list[dict], monthly: dict, location: str,
            today: date, generated: datetime) -> str:
     bdays = birthdays(active, today)
     this_month = sum(1 for b in bdays if b["month"] == today.month)
     return TEMPLATE.format(
-        low_classes=sum(1 for c in classes if c["avg"] < LOW_AVG),
-        attendance=render_attendance(classes),
+        attendance=render_attendance(monthly, today),
         location=html.escape(location),
         total=len(active),
         updated=generated.strftime("%d.%m.%Y %H:%M"),
@@ -481,12 +522,14 @@ TEMPLATE = """<!DOCTYPE html>
     --bg: #f6f4f1; --surface: #ffffff; --ink: #1d1b19; --ink-2: #6b6560; --line: #e7e2dc;
     --never: #7c3aed; --month: #b91c1c; --weeks: #d97706; --week: #0e7490; --recent: #78716c; --ok: #15803d;
     --bday: #db2777; --wa: #128c7e; --chip: #efebe6; --shadow: 0 1px 2px rgba(0,0,0,.05), 0 2px 8px rgba(0,0,0,.04);
+    --seq: #2370cd; --on-seq: #ffffff;
   }}
   @media (prefers-color-scheme: dark) {{
     :root {{
       --bg: #151412; --surface: #1f1d1b; --ink: #f2efeb; --ink-2: #a8a19a; --line: #2f2c29;
       --never: #a78bfa; --month: #f87171; --weeks: #fbbf24; --week: #22d3ee; --recent: #a8a29e; --ok: #4ade80;
       --bday: #f472b6; --wa: #25d366; --chip: #2a2724; --shadow: none;
+      --seq: #519ced; --on-seq: #0b0b0b;
     }}
   }}
   * {{ box-sizing: border-box; }}
@@ -515,13 +558,28 @@ TEMPLATE = """<!DOCTYPE html>
   .ok {{ --c: var(--ok); }} .never {{ --c: var(--never); }} .month {{ --c: var(--month); }}
   .weeks {{ --c: var(--weeks); }} .week {{ --c: var(--week); }} .recent {{ --c: var(--recent); }}
   .bmonth, .soonlist, .bday {{ --c: var(--bday); }}
-  .classes {{ --c: var(--weeks); }}
-  .slot.crit {{ --c: var(--month); }} .slot.low {{ --c: var(--weeks); }} .slot.fine {{ --c: var(--ok); }}
-  .slot.above {{ display: none; }}
-  .show-all .slot.above {{ display: grid; }}
-  .section-note {{ margin: -4px 4px 8px; }}
-  .badge.trend-up {{ background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }}
-  .badge.trend-down {{ background: color-mix(in srgb, var(--month) 15%, transparent); color: var(--month); }}
+
+  /* Attendance: class picker + monthly bar chart (single series, one hue) */
+  .picker label {{ display: block; font-size: 13px; color: var(--ink-2); margin-bottom: 4px; }}
+  .picker select {{ width: 100%; font: inherit; font-size: 16px; color: var(--ink); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; }}
+  .chart {{ margin: 0 0 10px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px 12px 10px; box-shadow: var(--shadow); }}
+  .chart figcaption {{ font-size: 15px; font-weight: 650; margin-bottom: 2px; }}
+  .bars {{ display: flex; gap: 2px; align-items: stretch; height: 200px; padding-top: 22px; }}
+  .bar-col {{ flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; }}
+  .bar-track {{ flex: 1; width: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center;
+    border-bottom: 1px solid var(--line); }}
+  .bar {{ position: relative; width: min(70%, 30px); background: var(--seq); border-radius: 4px 4px 0 0; min-height: 2px; }}
+  .bar.partial {{ background: repeating-linear-gradient(135deg, var(--seq) 0 4px, color-mix(in srgb, var(--seq) 45%, transparent) 4px 7px); }}
+  .bar-col:hover .bar {{ filter: brightness(1.15); }}
+  .bar-v {{ position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%); margin-bottom: 3px;
+    font-size: 11.5px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }}
+  .bar-none {{ font-size: 12px; color: var(--ink-2); margin-bottom: 4px; }}
+  .bar-x {{ font-size: 11px; color: var(--ink-2); margin-top: 4px; white-space: nowrap; }}
+  .chart-sum {{ font-size: 13px; color: var(--ink-2); margin: 10px 0 0; }}
+  .chart-sum b {{ color: var(--ink); font-variant-numeric: tabular-nums; }}
+  @media (max-width: 520px) {{ .bar-v {{ font-size: 10px; }} .bar-x {{ font-size: 10px; }} }}
 
   .tools {{ display: none; background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
     padding: 12px; margin-bottom: 14px; box-shadow: var(--shadow); }}
@@ -592,7 +650,7 @@ TEMPLATE = """<!DOCTYPE html>
   <nav class="tabs" role="tablist">
     <a class="tab" role="tab" href="#absence" data-tab="absence" aria-selected="true">מי לא הגיעה <span class="n">({absent_week})</span></a>
     <a class="tab" role="tab" href="#birthdays" data-tab="birthdays" aria-selected="false">ימי הולדת <span class="n">({bday_month} החודש)</span></a>
-    <a class="tab" role="tab" href="#attendance" data-tab="attendance" aria-selected="false">ממוצע הגעה <span class="n">({low_classes})</span></a>
+    <a class="tab" role="tab" href="#attendance" data-tab="attendance" aria-selected="false">ממוצע הגעה</a>
   </nav>
 
   {absence}
@@ -620,15 +678,44 @@ TEMPLATE = """<!DOCTYPE html>
   var fromHash = location.hash.slice(1);
   show(document.getElementById(fromHash) && document.getElementById(fromHash).classList.contains("panel") ? fromHash : "absence");
 
-  // Class attendance: show only low classes, or all of them
-  var allBtn = document.getElementById("show-all-classes");
-  if (allBtn) allBtn.addEventListener("click", function () {{
-    var on = allBtn.getAttribute("aria-pressed") !== "true";
-    allBtn.setAttribute("aria-pressed", on);
-    var panel = document.getElementById("attendance");
-    panel.classList.toggle("show-all", on);
-    panel.querySelectorAll(".count[data-low]").forEach(function (c) {{ c.textContent = on ? c.dataset.all : c.dataset.low; }});
-  }});
+  // Attendance: pick a class, draw its monthly bar chart
+  var att = JSON.parse(document.getElementById("att-data").textContent);
+  var pick = document.getElementById("att-pick"), barsEl = document.getElementById("att-bars"),
+      titleEl = document.getElementById("att-title"), sumEl = document.getElementById("att-sum");
+  var byId = {{}};
+  att.series.forEach(function (s) {{ byId[s.id] = s; }});
+  function esc(t) {{ var d = document.createElement("div"); d.textContent = t; return d.innerHTML; }}
+  function draw(id) {{
+    var s = byId[id] || att.series[0];
+    var vals = s.v.filter(function (v) {{ return v !== null; }});
+    var top = Math.max.apply(null, vals.concat([1]));
+    titleEl.textContent = s.label;
+    barsEl.setAttribute("aria-label", s.label + ": ממוצע משתתפות לפי חודש");
+    barsEl.innerHTML = att.months.map(function (m, i) {{
+      var v = s.v[i], partial = i === att.partial, label = m + (partial ? "*" : "");
+      if (v === null) {{
+        return '<div class="bar-col" title="' + esc(att.monthsFull[i] + ": השיעור לא התקיים") + '"><div class="bar-track">' +
+          '<span class="bar-none">–</span></div><span class="bar-x">' + label + '</span></div>';
+      }}
+      var tip = att.monthsFull[i] + ": " + v.toFixed(1) + " משתתפות בממוצע, " + s.n[i] + " שיעורים";
+      return '<div class="bar-col" title="' + esc(tip) + '"><div class="bar-track">' +
+        '<div class="bar' + (partial ? " partial" : "") + '" style="height:' + (v / top * 100).toFixed(1) + '%">' +
+        '<span class="bar-v">' + v.toFixed(1) + '</span></div></div><span class="bar-x">' + label + '</span></div>';
+    }}).join("");
+    // Summary over complete months: overall average (weighted by classes held), best and worst month.
+    var tot = 0, cnt = 0, best = -1, worst = -1;
+    s.v.forEach(function (v, i) {{
+      if (v === null || i === att.partial) return;
+      tot += v * s.n[i]; cnt += s.n[i];
+      if (best < 0 || v > s.v[best]) best = i;
+      if (worst < 0 || v < s.v[worst]) worst = i;
+    }});
+    sumEl.innerHTML = cnt ? "ממוצע לאורך התקופה: <b>" + (tot / cnt).toFixed(1) + "</b> · החודש הכי חזק: " +
+      esc(att.monthsFull[best]) + " (<b>" + s.v[best].toFixed(1) + "</b>) · הכי חלש: " +
+      esc(att.monthsFull[worst]) + " (<b>" + s.v[worst].toFixed(1) + "</b>)" : "";
+  }}
+  pick.addEventListener("change", function () {{ draw(pick.value); }});
+  draw(pick.value);
 
   // Editable WhatsApp messages (one per tab)
   function updateLinks(kind, text) {{
@@ -698,20 +785,20 @@ TEMPLATE = """<!DOCTYPE html>
 def main() -> None:
     today = date.today()
     arbox = ArboxClient()
-    start = today - timedelta(days=LOOKBACK_DAYS)
+    start = min(today - timedelta(days=30), MONTHLY_FROM)  # 30 days are needed for the absence tab
     bookings = fetch_bookings(arbox, start, today)
     sessions = arbox.schedule(start, today)
 
     members, active, location, came_today = collect(arbox, today, bookings)
-    classes = class_attendance(sessions, bookings, today)
+    held = merge_sessions(sessions, bookings, today)
+    monthly = monthly_attendance(held, today)
 
     out = Path("output")
     out.mkdir(exist_ok=True)
     path = out / "dashboard.html"
-    path.write_text(render(members, active, classes, location, today, datetime.now()), encoding="utf-8")
-    low = sum(1 for c in classes if c["avg"] < LOW_AVG)
+    path.write_text(render(members, active, monthly, location, today, datetime.now()), encoding="utf-8")
     print(f"{len(members)} members not seen today, {came_today} came today, "
-          f"{low}/{len(classes)} recurring classes average < {LOW_AVG} -> {path.resolve()}")
+          f"{len(monthly['types'])} class types / {len(monthly['slots'])} recurring classes -> {path.resolve()}")
 
 
 if __name__ == "__main__":

@@ -71,11 +71,12 @@ class ArboxClient:
         return self.get_all("users/memberships")
 
     def schedule(self, from_date: date, to_date: date) -> list[dict]:
-        return self._by_week("schedule", from_date, to_date, "from_date", "to_date")
+        # Arbox limits the schedule to a 31-day range per request.
+        return self._by_chunks("schedule", from_date, to_date, "from_date", "to_date", days=31)
 
     def tasks(self, from_date: date, to_date: date) -> list[dict]:
         # Arbox limits tasks to a 7-day range per request.
-        return self._by_week("tasks", from_date, to_date, "from_date", "to_date")
+        return self._by_chunks("tasks", from_date, to_date, "from_date", "to_date", days=7)
 
     def report(self, name: str, from_date: date | None = None, to_date: date | None = None) -> list[dict]:
         """e.g. salesReport, bookingsReport, activeMembersReport, debtReport, entranceReport."""
@@ -84,11 +85,11 @@ class ArboxClient:
             params = {"fromDate": from_date.isoformat(), "toDate": to_date.isoformat()}
         return self.get_all(f"reports/{name}", params)
 
-    def _by_week(self, path: str, start: date, end: date, from_key: str, to_key: str) -> list[dict]:
+    def _by_chunks(self, path: str, start: date, end: date, from_key: str, to_key: str, days: int) -> list[dict]:
         rows: list[dict] = []
         cur = start
         while cur <= end:
-            chunk_end = min(cur + timedelta(days=6), end)
+            chunk_end = min(cur + timedelta(days=days - 1), end)
             rows += self.get_all(path, {from_key: cur.isoformat(), to_key: chunk_end.isoformat()})
             cur = chunk_end + timedelta(days=1)
         return rows
