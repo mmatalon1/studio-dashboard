@@ -32,6 +32,13 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      # Creates renewal / lead / trial follow-up tasks in Arbox (assigned to Shiran). Never twice:
+      # existing tasks are checked first. --quiet: counts only, no client names in the public logs.
+      - name: Create follow-up tasks in Arbox
+        env:
+          ARBOX_API_KEY: ${{ secrets.ARBOX_API_KEY }}
+        run: python create_tasks.py --apply --quiet
+
       # The repository is public, so nothing about clients may reach the logs: output is discarded.
       - name: Build dashboard from Arbox
         env:

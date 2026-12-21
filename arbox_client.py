@@ -6,7 +6,7 @@ The key is read from ARBOX_API_KEY in the project's .env file.
 from __future__ import annotations
 
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Iterator
 
 import requests
@@ -30,7 +30,10 @@ class ArboxClient:
         self.session.headers.update({"apiKey": self.api_key, "Accept": "application/json"})
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> dict:
-        r = self.session.get(f"{BASE_URL}/{path.lstrip('/')}", params=params, timeout=self.timeout)
+        return self._request("GET", path, params=params)
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> dict:
+        r = self.session.request(method, f"{BASE_URL}/{path.lstrip('/')}", timeout=self.timeout, **kwargs)
         try:
             body = r.json()
         except ValueError:
@@ -75,8 +78,31 @@ class ArboxClient:
         return self._by_chunks("schedule", from_date, to_date, "from_date", "to_date", days=31)
 
     def tasks(self, from_date: date, to_date: date) -> list[dict]:
-        # Arbox limits tasks to a 7-day range per request.
+        """Tasks whose reminder falls in the range (open and done). Arbox allows 7 days per request."""
         return self._by_chunks("tasks", from_date, to_date, "from_date", "to_date", days=7)
+
+    def task_types(self) -> list[dict]:
+        return self.get_all("tasks/types")
+
+    def create_task(self, *, location_id: int, task_type_id: int, reminder: datetime,
+                    user_id: int | None = None, assigned_to: int | None = None,
+                    description: str | None = None) -> int:
+        """Creates a task and returns its id. Tasks can't be edited or marked done through the API."""
+        body: dict[str, Any] = {
+            "location_id": location_id,
+            "task_type_id": task_type_id,
+            "reminder": {"date": reminder.strftime("%Y-%m-%d"), "time": reminder.strftime("%H:%M")},
+        }
+        if user_id is not None:
+            body["user_id"] = user_id
+        if assigned_to is not None:
+            body["assigned_to"] = assigned_to
+        if description:
+            body["description"] = description
+        return self._request("POST", "tasks", json=body)["data"]["task_id"]
+
+    def delete_task(self, task_id: int) -> None:
+        self._request("DELETE", f"tasks/{task_id}")
 
     def report(self, name: str, from_date: date | None = None, to_date: date | None = None) -> list[dict]:
         """e.g. salesReport, bookingsReport, activeMembersReport, debtReport, entranceReport."""

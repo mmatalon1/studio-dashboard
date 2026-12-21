@@ -1,6 +1,7 @@
 """Builds output/dashboard.html: a single self-contained studio dashboard to send to the studio.
 
-Two tabs: who hasn't come (absence by time buckets) and client birthdays by month.
+Tabs: open tasks (created in Arbox by create_tasks.py), who hasn't come (absence by time buckets),
+client birthdays by month, and average participants per class by month.
 All data is embedded in the file (no API key, no server). The page is pre-rendered HTML, so it
 still shows the data where JavaScript doesn't run (e.g. some phone file previews); tabs, filters,
 search and the editable WhatsApp messages work when it's opened in a normal browser.
@@ -20,6 +21,17 @@ from arbox_client import ArboxClient
 
 ABSENCE_MESSAGE = "היי {שם}, מתגעגעות אלייך בסטודיו 🙂 נשמח לראות אותך בשיעור השבוע!"
 BIRTHDAY_MESSAGE = "מזל טוב {שם}! 🎂 מאחלות לך שנה מלאה בבריאות, כוח ושמחה. מחכות לך בסטודיו 💪"
+
+# Tasks tab: WhatsApp message per task kind (kind comes from the [ref:<kind>:<id>] tag create_tasks.py adds)
+TASK_MESSAGES = {
+    "renewal": ("חידוש מנוי", "היי {שם}, המנוי שלך בסטודיו מסתיים בקרוב 🙂 רוצה שנחדש אותו כדי שלא תפספסי אימונים?"),
+    "lead": ("ליד", "היי {שם}, תודה שהתעניינת בסטודיו! 🙂 אשמח לספר לך על השיעורים ולתאם לך שיעור ניסיון."),
+    "trial": ("סיום שיעורי ניסיון", "היי {שם}, איך היו שיעורי הניסיון? 🙂 אשמח לעזור לך לבחור מנוי שמתאים לך."),
+    "other": ("משימה אחרת", "היי {שם} 🙂"),
+}
+TASKS_LOOKBACK_DAYS = 60   # open tasks whose reminder is up to this many days ago...
+TASKS_AHEAD_DAYS = 14      # ...or up to this many days ahead
+TASK_REF_RE = re.compile(r"\s*\[ref:(\w+):\d+\]")
 
 # (key, title, min_days, max_days, open_by_default)
 BUCKETS = [
@@ -493,13 +505,106 @@ def render_attendance(data: dict, today: date) -> str:
   </section>"""
 
 
+# --- tasks tab ------------------------------------------------------------------
+
+def open_tasks(tasks: list[dict], users: list[dict], today: date) -> list[dict]:
+    """Open Arbox tasks, with the client's phone and first name filled in from the users list."""
+    people = {u["user_id"]: u for u in users}
+    rows = []
+    for t in tasks:
+        if str(t.get("done")) == "1":
+            continue
+        when = datetime.strptime(t["reminder_time"][:16], "%Y-%m-%d %H:%M")
+        desc = t.get("description") or ""
+        m = TASK_REF_RE.search(desc)
+        person = people.get(t.get("user_id")) or {}
+        rows.append({
+            "id": t["task_id"],
+            "kind": m.group(1) if m and m.group(1) in TASK_MESSAGES else "other",
+            "text": TASK_REF_RE.sub("", desc).strip(),
+            "type": t.get("task_type") or "",
+            "name": clean(t.get("full_name") or person.get("full_name")) or "משימה כללית",
+            "first": clean(person.get("first_name")) or clean(t.get("full_name")).split(" ")[0] if (person or t.get("full_name")) else "",
+            "phone": t.get("phone") or person.get("phone") or "",
+            "staff": clean(t.get("staff_member")),
+            "when": when,
+            "days": (when.date() - today).days,
+        })
+    rows.sort(key=lambda r: (r["when"], r["name"]))
+    return rows
+
+
+def render_task_card(t: dict) -> str:
+    e = html.escape
+    if t["days"] < 0:
+        label = "באיחור" if t["days"] == -1 else f"באיחור {-t['days']} ימים"
+    elif t["days"] == 0:
+        label = "היום"
+    else:
+        label = "מחר" if t["days"] == 1 else f"בעוד {t['days']} ימים"
+    badges = [f'<span class="badge">{e(TASK_MESSAGES[t["kind"]][0] if t["kind"] != "other" else t["type"])}</span>']
+    if t["staff"]:
+        badges.append(f'<span class="badge muted">אחראית: {e(t["staff"])}</span>')
+    if not t["phone"] and t["name"] != "משימה כללית":
+        badges.append('<span class="badge muted">אין טלפון ב־Arbox</span>')
+    return f"""
+      <li class="card" data-first="{e(t['first'])}">
+        <div class="days"><span class="days-num">{t['when']:%d.%m}</span><span class="days-label">{label}</span></div>
+        <div class="info">
+          <div class="name">{e(t['name'])}</div>
+          {f'<div class="meta">{e(t["text"])}</div>' if t['text'] else ''}
+          {badges_html(badges)}
+        </div>
+        <div class="actions">{contact_buttons(t['phone'], t['first'], TASK_MESSAGES[t['kind']][1], 'task-' + t['kind'])}</div>
+      </li>"""
+
+
+def render_tasks(tasks: list[dict]) -> str:
+    groups = [
+        ("overdue", "באיחור", [t for t in tasks if t["days"] < 0]),
+        ("today", "להיום", [t for t in tasks if t["days"] == 0]),
+        ("upcoming", f"בשבועיים הקרובים", [t for t in tasks if t["days"] > 0]),
+    ]
+    sections = []
+    for key, title, items in groups:
+        cards = "".join(render_task_card(t) for t in items) or '<li class="empty">אין משימות כאן 🎉</li>'
+        sections.append(f"""
+    <details class="bucket tasks-{key}" open>
+      <summary><span class="dot"></span><h2>{title}</h2><span class="count">{len(items)}</span></summary>
+      <ul class="list">{cards}</ul>
+    </details>""")
+    editors = "".join(
+        f'<label class="hint">{label}</label>'
+        f'<textarea class="msg" data-kind="task-{kind}" data-default="{html.escape(text)}">{html.escape(text)}</textarea>'
+        for kind, (label, text) in TASK_MESSAGES.items() if kind != "other"
+    )
+    return f"""
+  <section class="panel" id="tasks" aria-label="משימות">
+    <div class="bday-head">
+      <h2 class="panel-title">משימות פתוחות</h2>
+      <p class="hint">המשימות נוצרות אוטומטית ב־Arbox: חידוש מנוי לפני סיום, שיחה עם ליד חדש, וסיום שיעורי ניסיון בלי רכישה.
+        מסמנים "בוצע" ב־Arbox (לא מוחקים), והמשימה תיעלם מכאן בעדכון הבא.</p>
+    </div>
+    <div class="tools" data-panel="tasks">
+      <details>
+        <summary>עריכת הודעות הוואטסאפ</summary>
+        {editors}
+        <p class="hint">{{שם}} יוחלף בשם הפרטי של המתאמנת.</p>
+      </details>
+    </div>
+    {''.join(sections)}
+  </section>"""
+
+
 # --- page -----------------------------------------------------------------------
 
-def render(members: list[dict], active: list[dict], monthly: dict, location: str,
+def render(members: list[dict], active: list[dict], monthly: dict, tasks: list[dict], location: str,
            today: date, generated: datetime) -> str:
     bdays = birthdays(active, today)
     this_month = sum(1 for b in bdays if b["month"] == today.month)
     return TEMPLATE.format(
+        tasks=render_tasks(tasks),
+        tasks_due=sum(1 for t in tasks if t["days"] <= 0),
         attendance=render_attendance(monthly, today),
         location=html.escape(location),
         total=len(active),
@@ -558,6 +663,9 @@ TEMPLATE = """<!DOCTYPE html>
   .ok {{ --c: var(--ok); }} .never {{ --c: var(--never); }} .month {{ --c: var(--month); }}
   .weeks {{ --c: var(--weeks); }} .week {{ --c: var(--week); }} .recent {{ --c: var(--recent); }}
   .bmonth, .soonlist, .bday {{ --c: var(--bday); }}
+  .tasks-overdue {{ --c: var(--month); }} .tasks-today {{ --c: var(--weeks); }} .tasks-upcoming {{ --c: var(--week); }}
+  #tasks .days-num {{ font-size: 17px; }}
+  .tools label.hint {{ display: block; margin-top: 8px; }}
 
   /* Attendance: class picker + monthly bar chart (single series, one hue) */
   .picker label {{ display: block; font-size: 13px; color: var(--ink-2); margin-bottom: 4px; }}
@@ -648,11 +756,13 @@ TEMPLATE = """<!DOCTYPE html>
   </header>
 
   <nav class="tabs" role="tablist">
-    <a class="tab" role="tab" href="#absence" data-tab="absence" aria-selected="true">מי לא הגיעה <span class="n">({absent_week})</span></a>
+    <a class="tab" role="tab" href="#tasks" data-tab="tasks" aria-selected="true">משימות <span class="n">({tasks_due})</span></a>
+    <a class="tab" role="tab" href="#absence" data-tab="absence" aria-selected="false">מי לא הגיעה <span class="n">({absent_week})</span></a>
     <a class="tab" role="tab" href="#birthdays" data-tab="birthdays" aria-selected="false">ימי הולדת <span class="n">({bday_month} החודש)</span></a>
     <a class="tab" role="tab" href="#attendance" data-tab="attendance" aria-selected="false">ממוצע הגעה</a>
   </nav>
 
+  {tasks}
   {absence}
   {birthdays}
   {attendance}
@@ -676,7 +786,7 @@ TEMPLATE = """<!DOCTYPE html>
     }});
   }});
   var fromHash = location.hash.slice(1);
-  show(document.getElementById(fromHash) && document.getElementById(fromHash).classList.contains("panel") ? fromHash : "absence");
+  show(document.getElementById(fromHash) && document.getElementById(fromHash).classList.contains("panel") ? fromHash : "tasks");
 
   // Attendance: pick a class, draw its monthly bar chart
   var att = JSON.parse(document.getElementById("att-data").textContent);
@@ -790,13 +900,17 @@ def main() -> None:
     sessions = arbox.schedule(start, today)
 
     members, active, location, came_today = collect(arbox, today, bookings)
+    tasks = open_tasks(
+        arbox.tasks(today - timedelta(days=TASKS_LOOKBACK_DAYS), today + timedelta(days=TASKS_AHEAD_DAYS)),
+        arbox.users(), today,
+    )
     held = merge_sessions(sessions, bookings, today)
     monthly = monthly_attendance(held, today)
 
     out = Path("output")
     out.mkdir(exist_ok=True)
     path = out / "dashboard.html"
-    path.write_text(render(members, active, monthly, location, today, datetime.now()), encoding="utf-8")
+    path.write_text(render(members, active, monthly, tasks, location, today, datetime.now()), encoding="utf-8")
     print(f"{len(members)} members not seen today, {came_today} came today, "
           f"{len(monthly['types'])} class types / {len(monthly['slots'])} recurring classes -> {path.resolve()}")
 
