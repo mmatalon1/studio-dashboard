@@ -1,0 +1,43 @@
+name: Keep hourly refresh active
+
+# GitHub pauses scheduled workflows in a public repository after 60 days without a commit.
+# Once a week this checks the date of the last commit; if it is older than 45 days, it adds an
+# empty commit, so the hourly dashboard refresh (and this workflow) never get paused.
+# Worst case between commits: 45 days + 1 week = 52 days, safely under 60.
+
+on:
+  schedule:
+    - cron: "0 3 * * 1" # Mondays 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Commit now even if the last commit is recent (for testing)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # only to push the empty commit; this workflow uses no other secrets
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Add an empty commit if the repository has been quiet for 45 days
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          last=$(git log -1 --format=%ct)
+          age_days=$(( ( $(date +%s) - last ) / 86400 ))
+          echo "Last commit was ${age_days} day(s) ago."
+          if [ "$age_days" -lt 45 ] && [ "$FORCE" != "true" ]; then
+            echo "Recent enough, nothing to do."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898583+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "Keep the scheduled dashboard refresh active"
+          git push
