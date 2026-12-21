@@ -1,7 +1,7 @@
 """Builds output/dashboard.html: a single self-contained studio dashboard to send to the studio.
 
 Tabs: open tasks (created in Arbox by create_tasks.py), who hasn't come (absence by time buckets),
-client birthdays by month, and average participants per class by month.
+client birthdays by month, average participants per class by month, and joining / leaving per month.
 All data is embedded in the file (no API key, no server). The page is pre-rendered HTML, so it
 still shows the data where JavaScript doesn't run (e.g. some phone file previews); tabs, filters,
 search and the editable WhatsApp messages work when it's opened in a normal browser.
@@ -29,7 +29,14 @@ TASK_MESSAGES = {
     "trial": ("סיום שיעורי ניסיון", "היי {שם}, איך היו שיעורי הניסיון? 🙂 אשמח לעזור לך לבחור מנוי שמתאים לך."),
     "other": ("משימה אחרת", "היי {שם} 🙂"),
 }
-TASKS_LOOKBACK_DAYS = 60   # open tasks whose reminder is up to this many days ago...
+# Joining & leaving tab: WhatsApp message per group in the names list
+JL_MESSAGES = {
+    "new": ("הצטרפו (חדשות)", "היי {שם}, איזה כיף שהצטרפת לסטודיו! 🙂 אם יש שאלה על השיעורים או המנוי, אני כאן."),
+    "returning": ("חזרו", "היי {שם}, כל כך כיף שחזרת לסטודיו! 💪 מחכות לך בשיעורים."),
+    "left": ("עזבו", "היי {שם}, מתגעגעות אלייך בסטודיו 💜 נשמח לשמוע איך את, ואם תרצי לחזור יש לנו הצעה בשבילך."),
+}
+JOIN_LEAVE_GRACE_DAYS = 14  # a membership renewed within this many days of the last one ending is not a leave
+TASKS_LOOKBACK_DAYS = 60  # open tasks whose reminder is up to this many days ago...
 TASKS_AHEAD_DAYS = 14      # ...or up to this many days ahead
 TASK_REF_RE = re.compile(r"\s*\[ref:(\w+):\d+\]")
 
@@ -505,6 +512,265 @@ def render_attendance(data: dict, today: date) -> str:
   </section>"""
 
 
+# --- joining & leaving tab ------------------------------------------------------
+
+def membership_kind(m: dict, types: dict) -> str:
+    """paid / trial / single (one-time entry) / freefit. Only paid memberships count as membership."""
+    name = m.get("membership_type_name") or ""
+    mtype = (types.get(m.get("membership_type_id")) or {}).get("type")
+    if "FreeFit" in name:
+        return "freefit"
+    if mtype == "trial" or "נסיון" in name or "ניסיון" in name:
+        return "trial"
+    if mtype == "onetime" or "חד פעמית" in name:
+        return "single"
+    return "paid"
+
+
+def join_leave(memberships: list[dict], types: dict, users: list[dict], today: date) -> list[dict]:
+    """Per complete month since MONTHLY_FROM: active members on the 1st, who joined (new / returning) and who left.
+
+    Each client's paid memberships are merged into continuous spells; a gap of up to JOIN_LEAVE_GRACE_DAYS
+    between memberships is a late renewal, not leaving and rejoining. A spell starting in the month is a
+    join (new if it's her first paid spell ever, otherwise returning); a spell ending in it is a leave.
+    A month's leaving count is final only once the grace period after its last day has passed.
+    Each month also carries the clients behind its numbers (names, phone, membership) for the names list.
+    """
+    people = {u["user_id"]: u for u in users}
+    by_user: dict[int, list[tuple[date, date, dict]]] = {}
+    for m in memberships:
+        if str(m.get("cancelled")) == "1" or membership_kind(m, types) != "paid":
+            continue
+        try:
+            start, end = date.fromisoformat(m["start_date"][:10]), date.fromisoformat(m["end_date"][:10])
+        except (TypeError, ValueError):
+            continue
+        by_user.setdefault(m["user_id"], []).append((start, end, m))
+
+    grace = timedelta(days=JOIN_LEAVE_GRACE_DAYS)
+    spells: list[list[dict]] = []  # per client: continuous paid spells, oldest first
+    for periods in by_user.values():
+        periods.sort(key=lambda p: (p[0], p[1]))
+        merged = [{"start": periods[0][0], "end": periods[0][1], "first_m": periods[0][2], "last_m": periods[0][2]}]
+        for start, end, m in periods[1:]:
+            cur = merged[-1]
+            if start <= cur["end"] + grace:
+                if end >= cur["end"]:
+                    cur["end"], cur["last_m"] = end, m
+            else:
+                merged.append({"start": start, "end": end, "first_m": m, "last_m": m})
+        spells.append(merged)
+
+    def person(m: dict) -> dict:
+        u = people.get(m["user_id"]) or {}
+        return {
+            "name": clean(u.get("full_name") or m.get("full_name")),
+            "first": first_name(u) if u else clean(m.get("full_name")).split(" ")[0],
+            "phone": u.get("phone") or m.get("phone") or "",
+        }
+
+    rows = []
+    y, mo = MONTHLY_FROM.year, MONTHLY_FROM.month
+    while (y, mo) < (today.year, today.month):  # complete months only
+        first = date(y, mo, 1)
+        last = date(y + mo // 12, mo % 12 + 1, 1) - timedelta(days=1)
+        active = 0
+        names: dict[str, list[dict]] = {"new": [], "returning": [], "left": []}
+        for merged in spells:
+            if any(sp["start"] <= first <= sp["end"] for sp in merged):
+                active += 1
+            for i, sp in enumerate(merged):
+                if first <= sp["start"] <= last:
+                    item = {**person(sp["first_m"]), "date": sp["start"],
+                            "membership": clean(sp["first_m"].get("membership_type_name"))}
+                    if i == 0:
+                        names["new"].append(item)
+                    else:
+                        names["returning"].append({**item, "away": (sp["start"] - merged[i - 1]["end"]).days})
+                if first <= sp["end"] <= last:
+                    names["left"].append({**person(sp["last_m"]), "date": sp["end"],
+                                          "membership": clean(sp["last_m"].get("membership_type_name")),
+                                          "since": sp["start"], "came_back": i + 1 < len(merged)})
+        for group in names.values():
+            group.sort(key=lambda x: (x["date"], x["name"]))
+        new, returning, left = len(names["new"]), len(names["returning"]), len(names["left"])
+        rows.append({
+            "month": (y, mo), "active": active, "new": new, "returning": returning, "left": left,
+            "join_pct": (new + returning) / active * 100 if active else 0.0,
+            "leave_pct": left / active * 100 if active else 0.0,
+            "final": last + grace < today, "names": names,
+        })
+        y, mo = (y + 1, 1) if mo == 12 else (y, mo + 1)
+    return rows
+
+
+def duration_he(days: int) -> str:
+    """Hebrew length of time: 'שבועיים', '5 חודשים', 'שנתיים'..."""
+    months = round(days / 30.4)
+    if months < 1:
+        return f"{days} ימים"
+    if months < 24:
+        return {1: "חודש אחד", 2: "חודשיים"}.get(months, f"{months} חודשים")
+    years = round(days / 365)
+    return "שנתיים" if years == 2 else f"{years} שנים"
+
+
+def render_jl_card(item: dict, group: str) -> str:
+    e = html.escape
+    badges = []
+    if group == "returning":
+        badges.append(f'<span class="badge">חזרה אחרי הפסקה של {duration_he(item["away"])}</span>')
+    if group == "left":
+        badges.append(f'<span class="badge muted">הייתה מנויה ברצף {duration_he((item["date"] - item["since"]).days)}</span>')
+        if item["came_back"]:
+            badges.append('<span class="badge">חזרה מאז</span>')
+    if not item["phone"]:
+        badges.append('<span class="badge muted">אין טלפון ב־Arbox</span>')
+    label = {"new": "הצטרפה", "returning": "חזרה", "left": "המנוי נגמר"}[group]
+    return f"""
+        <li class="card" data-first="{e(item['first'])}">
+          <div class="days"><span class="days-num">{item['date']:%d.%m}</span><span class="days-label">{label}</span></div>
+          <div class="info">
+            <div class="name">{e(item['name'])}</div>
+            <div class="meta">{e(item['membership'])}</div>
+            {badges_html(badges)}
+          </div>
+          <div class="actions">{contact_buttons(item['phone'], item['first'], JL_MESSAGES[group][1], 'jl-' + group)}</div>
+        </li>"""
+
+
+def render_jl_names(r: dict, title: str) -> str:
+    key = f"{r['month'][0]}-{r['month'][1]:02d}"
+    groups = []
+    for group, heading in (("new", "חדשות"), ("returning", "חוזרות"), ("left", "עזבו")):
+        items = r["names"][group]
+        cards = "".join(render_jl_card(i, group) for i in items) or '<li class="empty">אין</li>'
+        groups.append(f"""
+      <details class="bucket jl-g-{group}" data-group="{group}" open>
+        <summary><span class="dot"></span><h2>{heading}</h2><span class="count">{len(items)}</span></summary>
+        <ul class="list">{cards}</ul>
+      </details>""")
+    note = "" if r["final"] else '<p class="hint">* רשימת העוזבות עדיין לא סופית: חלקן עוד יכולות לחדש.</p>'
+    return f"""
+    <div class="jl-names" id="jl-names-{key}" data-month="{key}">
+      <div class="jl-names-head"><h3>{title}</h3><button type="button" class="btn jl-close">סגירה</button></div>
+      {note}{''.join(groups)}
+    </div>"""
+
+
+def render_join_leave(rows: list[dict], today: date) -> str:
+    e = html.escape
+    head = """
+  <section class="panel" id="joinleave" aria-label="הצטרפות ועזיבה">
+    <div class="bday-head">
+      <h2 class="panel-title">הצטרפות ועזיבה, לפי חודש</h2>"""
+    if not rows:
+        return head + '<p class="hint">הנתון הראשון יופיע בסוף החודש הראשון.</p></div></section>'
+
+    def full(r: dict) -> str:
+        return f"{HEBREW_MONTHS[r['month'][1] - 1]} {r['month'][0]}"
+
+    def pct(v: float) -> str:
+        return f"{v:.1f}%"
+
+    def signed(n: int) -> str:
+        return f"{n:+d}" if n else "0"
+
+    def key(r: dict) -> str:
+        return f"{r['month'][0]}-{r['month'][1]:02d}"
+
+    join_row = rows[-1]
+    leave_row = next((r for r in reversed(rows) if r["final"]), rows[0])
+    joined = join_row["new"] + join_row["returning"]
+    net = leave_row["new"] + leave_row["returning"] - leave_row["left"]
+    leave_note = ("" if leave_row is join_row else
+                  f" · {HEBREW_MONTHS[join_row['month'][1] - 1]} ייסגר ב־"
+                  f"{(date(today.year, today.month, 1) + timedelta(days=JOIN_LEAVE_GRACE_DAYS)):%d.%m}")
+    tiles = f"""
+    <div class="tiles jl-tiles">
+      <button type="button" class="tile jl-join" data-open="{key(join_row)}" data-group="new"><span class="tile-num">{pct(join_row['join_pct'])}</span>
+        <span class="tile-label">הצטרפו ב{full(join_row)}: {joined} מתאמנות
+          ({join_row['new']} חדשות, {join_row['returning']} חוזרות)</span><span class="tile-more">לרשימת השמות ›</span></button>
+      <button type="button" class="tile jl-leave" data-open="{key(leave_row)}" data-group="left"><span class="tile-num">{pct(leave_row['leave_pct'])}</span>
+        <span class="tile-label">עזבו ב{full(leave_row)}: {leave_row['left']} מתאמנות{leave_note}</span><span class="tile-more">לרשימת השמות ›</span></button>
+      <button type="button" class="tile jl-net" data-open="{key(leave_row)}"><span class="tile-num" dir="ltr">{signed(net)}</span>
+        <span class="tile-label">שינוי נטו ב{full(leave_row)} (הצטרפו פחות עזבו)</span><span class="tile-more">לרשימת השמות ›</span></button>
+    </div>"""
+
+    peak = max([r["join_pct"] for r in rows] + [r["leave_pct"] for r in rows] + [1.0])
+    step = 5 if peak <= 20 else 10
+    top = max(peak, step)
+    ticks = list(range(step, int(top) + 1, step))
+    # light gridlines in every month's track, labelled once in an axis column at the end
+    grid = ", ".join(f"linear-gradient(to top, transparent calc({t / top * 100:.2f}% - 1px), var(--line) calc({t / top * 100:.2f}% - 1px), "
+                     f"var(--line) {t / top * 100:.2f}%, transparent {t / top * 100:.2f}%)" for t in ticks)
+    axis = ('<div class="bar-col jl-axis" aria-hidden="true"><div class="bar-track">'
+            + "".join(f'<span style="bottom:{t / top * 100:.2f}%">{t}%</span>' for t in ticks)
+            + '</div><span class="bar-x">&nbsp;</span></div>')
+    cols = []
+    for r in rows:
+        name = HEBREW_MONTHS_SHORT[r["month"][1] - 1]
+        mark = "" if r["final"] else "*"
+        join_tip = (f"{full(r)}: הצטרפו {r['new'] + r['returning']} ({pct(r['join_pct'])}), "
+                    f"{r['new']} חדשות ו־{r['returning']} חוזרות, מתוך {r['active']} פעילות")
+        leave_tip = (f"{full(r)}: עזבו {r['left']} ({pct(r['leave_pct'])}) מתוך {r['active']} פעילות"
+                     + ("" if r["final"] else ", עדיין לא סופי"))
+        cols.append(
+            f'<div class="bar-col"><div class="bar-track jl-pair">'
+            f'<div class="bar jl-b-join" style="height:{r["join_pct"] / top * 100:.1f}%" title="{e(join_tip)}"></div>'
+            f'<div class="bar jl-b-leave{"" if r["final"] else " partial"}" style="height:{r["leave_pct"] / top * 100:.1f}%" '
+            f'title="{e(leave_tip)}"></div></div><span class="bar-x">{name}{mark}</span></div>')
+
+    table_rows = "".join(
+        f"<tr data-open=\"{key(r)}\" tabindex=\"0\" role=\"button\" aria-label=\"שמות {full(r)}\">"
+        f"<th scope=\"row\">{full(r)}{'' if r['final'] else '*'} <span class=\"jl-go\">›</span></th><td>{r['active']}</td>"
+        f"<td>{r['new']}</td><td>{r['returning']}</td><td>{r['left']}</td>"
+        f"<td>{pct(r['join_pct'])}</td><td>{pct(r['leave_pct'])}</td>"
+        f"<td dir=\"ltr\">{signed(r['new'] + r['returning'] - r['left'])}</td></tr>"
+        for r in reversed(rows))
+    editors = "".join(
+        f'<label class="hint">{label}</label>'
+        f'<textarea class="msg" data-kind="jl-{group}" data-default="{e(text)}">{e(text)}</textarea>'
+        for group, (label, text) in JL_MESSAGES.items()
+    )
+    provisional = ("" if all(r["final"] for r in rows) else
+                   f'<p class="hint">* העזיבה בחודש הזה עדיין לא סופית: מי שסיימה מנוי בסוף החודש יכולה עוד לחדש '
+                   f'(ממתינים {JOIN_LEAVE_GRACE_DAYS} יום).</p>')
+
+    return head + f"""
+      <p class="hint">האחוזים מתוך המנויות הפעילות ב־1 לחודש. נספרים רק מנויים וכרטיסיות בתשלום
+        (בלי שיעורי ניסיון, כניסות חד פעמיות ו־FreeFit).
+        <b>עזבה</b> = המנוי הסתיים ולא נקנה מנוי חדש תוך {JOIN_LEAVE_GRACE_DAYS} יום.
+        <b>חוזרת</b> = מתאמנת שהייתה בעבר, עזבה וחזרה.</p>
+    </div>
+    {tiles}
+    <figure class="chart jl-chart">
+      <figcaption>אחוז הצטרפות ואחוז עזיבה בכל חודש</figcaption>
+      <div class="legend"><span><i class="sw jl-b-join"></i>הצטרפו</span><span><i class="sw jl-b-leave"></i>עזבו</span></div>
+      <div class="bars" role="img" style="--grid: {grid}" aria-label="אחוז הצטרפות ואחוז עזיבה לפי חודש. המספרים המלאים בטבלה מתחת.">{''.join(cols)}{axis}</div>
+    </figure>
+    {provisional}
+    <details class="tools jl-table" open>
+      <summary>כל המספרים</summary>
+      <p class="hint">לחצי על חודש כדי לראות מי הצטרפה ומי עזבה.</p>
+      <table>
+        <thead><tr><th scope="col">חודש</th><th scope="col">פעילות ב־1</th><th scope="col">חדשות</th>
+          <th scope="col">חוזרות</th><th scope="col">עזבו</th><th scope="col">הצטרפות</th><th scope="col">עזיבה</th>
+          <th scope="col">נטו</th></tr></thead>
+        <tbody>{table_rows}</tbody>
+      </table>
+    </details>
+    <div class="tools" data-panel="joinleave">
+      <details>
+        <summary>עריכת הודעות הוואטסאפ</summary>
+        {editors}
+        <p class="hint">{{שם}} יוחלף בשם הפרטי של המתאמנת.</p>
+      </details>
+    </div>
+    {''.join(render_jl_names(r, full(r)) for r in reversed(rows))}
+  </section>"""
+
+
 # --- tasks tab ------------------------------------------------------------------
 
 def open_tasks(tasks: list[dict], users: list[dict], today: date) -> list[dict]:
@@ -598,14 +864,15 @@ def render_tasks(tasks: list[dict]) -> str:
 
 # --- page -----------------------------------------------------------------------
 
-def render(members: list[dict], active: list[dict], monthly: dict, tasks: list[dict], location: str,
-           today: date, generated: datetime) -> str:
+def render(members: list[dict], active: list[dict], monthly: dict, tasks: list[dict], joins: list[dict],
+           location: str, today: date, generated: datetime) -> str:
     bdays = birthdays(active, today)
     this_month = sum(1 for b in bdays if b["month"] == today.month)
     return TEMPLATE.format(
         tasks=render_tasks(tasks),
         tasks_due=sum(1 for t in tasks if t["days"] <= 0),
         attendance=render_attendance(monthly, today),
+        joinleave=render_join_leave(joins, today),
         location=html.escape(location),
         total=len(active),
         updated=generated.strftime("%d.%m.%Y %H:%M"),
@@ -628,6 +895,7 @@ TEMPLATE = """<!DOCTYPE html>
     --never: #7c3aed; --month: #b91c1c; --weeks: #d97706; --week: #0e7490; --recent: #78716c; --ok: #15803d;
     --bday: #db2777; --wa: #128c7e; --chip: #efebe6; --shadow: 0 1px 2px rgba(0,0,0,.05), 0 2px 8px rgba(0,0,0,.04);
     --seq: #2370cd; --on-seq: #ffffff;
+    --join: #257de0; --leave: #f47230;
   }}
   @media (prefers-color-scheme: dark) {{
     :root {{
@@ -635,6 +903,7 @@ TEMPLATE = """<!DOCTYPE html>
       --never: #a78bfa; --month: #f87171; --weeks: #fbbf24; --week: #22d3ee; --recent: #a8a29e; --ok: #4ade80;
       --bday: #f472b6; --wa: #25d366; --chip: #2a2724; --shadow: none;
       --seq: #519ced; --on-seq: #0b0b0b;
+      --join: #338ced; --leave: #e76624;
     }}
   }}
   * {{ box-sizing: border-box; }}
@@ -687,6 +956,41 @@ TEMPLATE = """<!DOCTYPE html>
   .bar-x {{ font-size: 11px; color: var(--ink-2); margin-top: 4px; white-space: nowrap; }}
   .chart-sum {{ font-size: 13px; color: var(--ink-2); margin: 10px 0 0; }}
   .chart-sum b {{ color: var(--ink); font-variant-numeric: tabular-nums; }}
+  /* Joining & leaving: two series side by side per month (categorical slots 1-2), table view below */
+  .jl-tiles {{ grid-template-columns: repeat(3, 1fr); }}
+  .jl-tiles .tile-num {{ color: var(--ink); }}
+  .jl-join {{ --c: var(--join); }} .jl-leave {{ --c: var(--leave); }} .jl-net {{ --c: var(--ink-2); }}
+  .legend {{ display: flex; gap: 14px; font-size: 13px; color: var(--ink-2); margin: 4px 0 2px; }}
+  .legend span {{ display: inline-flex; align-items: center; gap: 6px; }}
+  .sw {{ width: 10px; height: 10px; border-radius: 3px; display: inline-block; }}
+  .jl-pair {{ flex-direction: row; align-items: flex-end; justify-content: center; gap: 2px; background: var(--grid); }}
+  .jl-axis {{ flex: 0 0 30px; }}
+  .jl-axis .bar-track {{ position: relative; border-bottom-color: transparent; }}
+  .jl-axis .bar-track span {{ position: absolute; inset-inline-start: 4px; transform: translateY(50%); font-size: 10.5px;
+    color: var(--ink-2); font-variant-numeric: tabular-nums; direction: ltr; }}
+  .jl-pair .bar {{ width: min(38%, 14px); }}
+  .jl-b-join {{ background: var(--join); }} .jl-b-leave {{ background: var(--leave); }}
+  .jl-pair .bar.jl-b-leave.partial {{ background: repeating-linear-gradient(135deg, var(--leave) 0 4px,
+    color-mix(in srgb, var(--leave) 40%, transparent) 4px 7px); }}
+  .jl-pair .bar:hover {{ filter: brightness(1.15); }}
+  button.tile {{ font: inherit; text-align: start; cursor: pointer; }}
+  button.tile:hover {{ border-color: var(--c); }}
+  .tile-more {{ font-size: 12px; color: var(--ink-2); margin-top: 4px; }}
+  .jl-table tbody tr {{ cursor: pointer; }}
+  .jl-table tbody tr:hover, .jl-table tbody tr[aria-pressed=true] {{ background: var(--chip); }}
+  .jl-go {{ color: var(--ink-2); font-weight: 400; }}
+  .jl-g-new, .jl-g-returning {{ --c: var(--join); }} .jl-g-left {{ --c: var(--leave); }}
+  .jl-names {{ margin-top: 18px; scroll-margin-top: 12px; }}
+  .js .jl-names {{ display: none; }}
+  .js .jl-names.open {{ display: block; }}
+  .jl-names-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
+  .jl-names-head h3 {{ margin: 0; font-size: 19px; }}
+  .jl-names-head .btn {{ flex: none; }}
+  .jl-names .bucket {{ scroll-margin-top: 12px; }}
+  .jl-table table {{ width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; margin-top: 8px; }}
+  .jl-table th, .jl-table td {{ padding: 5px 4px; text-align: center; border-bottom: 1px solid var(--line); }}
+  .jl-table thead th {{ font-size: 12px; color: var(--ink-2); font-weight: 600; }}
+  .jl-table tbody th {{ text-align: right; font-weight: 600; white-space: nowrap; }}
   @media (max-width: 520px) {{ .bar-v {{ font-size: 10px; }} .bar-x {{ font-size: 10px; }} }}
 
   .tools {{ display: none; background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
@@ -741,6 +1045,8 @@ TEMPLATE = """<!DOCTYPE html>
   footer {{ margin-top: 28px; font-size: 12px; color: var(--ink-2); }}
   @media (max-width: 520px) {{
     .tiles {{ grid-template-columns: repeat(2, 1fr); }}
+    .jl-tiles {{ grid-template-columns: repeat(3, 1fr); }}
+    .jl-tiles .tile-num {{ font-size: 21px; }}
     .card {{ grid-template-columns: 48px 1fr; }}
     .actions {{ grid-column: 1 / -1; flex-direction: row; }}
     .actions:empty {{ display: none; }}
@@ -760,12 +1066,14 @@ TEMPLATE = """<!DOCTYPE html>
     <a class="tab" role="tab" href="#absence" data-tab="absence" aria-selected="false">מי לא הגיעה <span class="n">({absent_week})</span></a>
     <a class="tab" role="tab" href="#birthdays" data-tab="birthdays" aria-selected="false">ימי הולדת <span class="n">({bday_month} החודש)</span></a>
     <a class="tab" role="tab" href="#attendance" data-tab="attendance" aria-selected="false">ממוצע הגעה</a>
+    <a class="tab" role="tab" href="#joinleave" data-tab="joinleave" aria-selected="false">הצטרפות ועזיבה</a>
   </nav>
 
   {tasks}
   {absence}
   {birthdays}
   {attendance}
+  {joinleave}
 
   <footer>הקובץ נוצר אוטומטית מנתוני Arbox. כולל פרטי לקוחות, לא להעביר הלאה.</footer>
 </div>
@@ -826,6 +1134,32 @@ TEMPLATE = """<!DOCTYPE html>
   }}
   pick.addEventListener("change", function () {{ draw(pick.value); }});
   draw(pick.value);
+
+  // Joining & leaving: open a month's names from the table or a tile
+  var jl = document.getElementById("joinleave");
+  function openNames(month, group) {{
+    var target = null;
+    jl.querySelectorAll(".jl-names").forEach(function (n) {{
+      var on = n.dataset.month === month; n.classList.toggle("open", on); if (on) target = n;
+    }});
+    jl.querySelectorAll("tr[data-open]").forEach(function (tr) {{ tr.setAttribute("aria-pressed", tr.dataset.open === month); }});
+    if (!target) return;
+    var g = group && target.querySelector('[data-group="' + group + '"]');
+    if (g) g.open = true;
+    (g || target).scrollIntoView({{ behavior: "smooth", block: "start" }});
+  }}
+  jl.querySelectorAll("[data-open]").forEach(function (el) {{
+    el.addEventListener("click", function () {{ openNames(el.dataset.open, el.dataset.group); }});
+    el.addEventListener("keydown", function (ev) {{
+      if (ev.key === "Enter" || ev.key === " ") {{ ev.preventDefault(); openNames(el.dataset.open, el.dataset.group); }}
+    }});
+  }});
+  jl.querySelectorAll(".jl-close").forEach(function (b) {{
+    b.addEventListener("click", function () {{
+      openNames(null);
+      jl.querySelector(".jl-table").scrollIntoView({{ behavior: "smooth", block: "start" }});
+    }});
+  }});
 
   // Editable WhatsApp messages (one per tab)
   function updateLinks(kind, text) {{
@@ -900,17 +1234,20 @@ def main() -> None:
     sessions = arbox.schedule(start, today)
 
     members, active, location, came_today = collect(arbox, today, bookings)
+    users = arbox.users()
     tasks = open_tasks(
         arbox.tasks(today - timedelta(days=TASKS_LOOKBACK_DAYS), today + timedelta(days=TASKS_AHEAD_DAYS)),
-        arbox.users(), today,
+        users, today,
     )
+    joins = join_leave(arbox.user_memberships(), {t["membership_type_id"]: t for t in arbox.membership_types()},
+                       users, today)
     held = merge_sessions(sessions, bookings, today)
     monthly = monthly_attendance(held, today)
 
     out = Path("output")
     out.mkdir(exist_ok=True)
     path = out / "dashboard.html"
-    path.write_text(render(members, active, monthly, tasks, location, today, datetime.now()), encoding="utf-8")
+    path.write_text(render(members, active, monthly, tasks, joins, location, today, datetime.now()), encoding="utf-8")
     print(f"{len(members)} members not seen today, {came_today} came today, "
           f"{len(monthly['types'])} class types / {len(monthly['slots'])} recurring classes -> {path.resolve()}")
 
