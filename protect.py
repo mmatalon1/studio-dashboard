@@ -30,6 +30,14 @@ def encrypt(plaintext: str, password: str) -> dict:
     return {"salt": b64(salt), "iv": b64(iv), "ct": b64(ct), "iter": ITERATIONS}
 
 
+def decrypt(payload: dict, password: str) -> str:
+    """Raises cryptography.exceptions.InvalidTag if the password is wrong."""
+    raw = {k: base64.b64decode(payload[k]) for k in ("salt", "iv", "ct")}
+    key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=raw["salt"],
+                     iterations=payload["iter"]).derive(password.encode())
+    return AESGCM(key).decrypt(raw["iv"], raw["ct"], None).decode("utf-8")
+
+
 def lock_page(payload: dict) -> str:
     return LOCK_TEMPLATE.replace("__PAYLOAD__", json.dumps(payload))
 

@@ -8,7 +8,7 @@ Three kinds of task, all assigned to Shiran:
   trial    A trial package ended (expired or used up) in the past week and the client bought nothing.
 
 Each task's description ends with a reference tag, e.g. [ref:renewal:123456]. Existing tasks (open or
-done) are checked for that tag first, so running this every hour never creates a task twice.
+done) are checked for that tag first, so running this again never creates a task twice.
 Tasks should be marked done in Arbox, not deleted: a deleted task can be created again while its
 condition still holds.
 
@@ -167,12 +167,40 @@ def plan_trials(memberships: list[dict], types: dict, today: date) -> list[Plann
     return tasks
 
 
-def existing_refs(arbox: ArboxClient, today: date) -> set[str]:
-    refs = set()
-    for t in arbox.tasks(today - timedelta(days=EXISTING_TASKS_LOOKBACK_DAYS), today + timedelta(days=30)):
-        for kind, ref_id in REF_RE.findall(t.get("description") or ""):
-            refs.add(f"[ref:{kind}:{ref_id}]")
-    return refs
+def task_refs(tasks: list[dict]) -> set[str]:
+    return {f"[ref:{kind}:{ref_id}]" for t in tasks for kind, ref_id in REF_RE.findall(t.get("description") or "")}
+
+
+def run(arbox: ArboxClient, today: date, memberships: list[dict], types: dict, *, apply: bool, quiet: bool) -> list[dict]:
+    """Plans the tasks and, with apply, creates the missing ones. Returns Arbox's tasks, including the new ones."""
+    planned = (plan_renewals(memberships, types, today) + plan_leads(arbox.leads(), today)
+               + plan_trials(memberships, types, today))
+    tasks = arbox.tasks(today - timedelta(days=EXISTING_TASKS_LOOKBACK_DAYS), today + timedelta(days=30))
+    done = task_refs(tasks)
+    new = [t for t in planned if t.ref not in done]
+
+    counts = {k: sum(1 for t in new if t.kind == k) for k in ("renewal", "lead", "trial")}
+    mode = "Creating" if apply else "Dry run, would create"
+    print(f"{mode} {len(new)} task(s) {counts}; {len(planned) - len(new)} already exist.")
+    new.sort(key=lambda t: (t.reminder, t.kind))
+    if not quiet:
+        for t in new:
+            print(f"  {t.reminder:%d.%m %H:%M}  {t.task_type:12}  {t.name:24}  {t.text}")
+    if not (apply and new):
+        return tasks
+
+    type_ids = {t["type"]: t["task_type_id"] for t in arbox.task_types()}
+    missing = {t.task_type for t in new} - type_ids.keys()
+    if missing:
+        raise SystemExit(f"Task type(s) not found in Arbox: {', '.join(missing)}")
+    location_id = arbox.locations()[0]["location_id"]
+    for t in new:
+        arbox.create_task(location_id=location_id, task_type_id=type_ids[t.task_type], reminder=t.reminder,
+                          user_id=t.user_id, assigned_to=ASSIGNEE_ID, description=t.description)
+
+    # Read back only the days the new tasks fall on (today or tomorrow, so one request).
+    fresh = arbox.tasks(min(t.reminder for t in new).date(), max(t.reminder for t in new).date())
+    return list({t["task_id"]: t for t in tasks + fresh}.values())
 
 
 def main() -> None:
@@ -182,30 +210,8 @@ def main() -> None:
     args = parser.parse_args()
 
     arbox = ArboxClient()
-    today = date.today()
     types = {t["membership_type_id"]: t for t in arbox.membership_types()}
-    memberships = arbox.user_memberships()
-    planned = (plan_renewals(memberships, types, today) + plan_leads(arbox.leads(), today)
-               + plan_trials(memberships, types, today))
-
-    done = existing_refs(arbox, today)
-    new = [t for t in planned if t.ref not in done]
-
-    type_ids = {t["type"]: t["task_type_id"] for t in arbox.task_types()}
-    missing = {t.task_type for t in new} - type_ids.keys()
-    if missing:
-        raise SystemExit(f"Task type(s) not found in Arbox: {', '.join(missing)}")
-    location_id = arbox.locations()[0]["location_id"]
-
-    counts = {k: sum(1 for t in new if t.kind == k) for k in ("renewal", "lead", "trial")}
-    mode = "Creating" if args.apply else "Dry run, would create"
-    print(f"{mode} {len(new)} task(s) {counts}; {len(planned) - len(new)} already exist.")
-    for t in sorted(new, key=lambda t: (t.reminder, t.kind)):
-        if not args.quiet:
-            print(f"  {t.reminder:%d.%m %H:%M}  {t.task_type:12}  {t.name:24}  {t.text}")
-        if args.apply:
-            arbox.create_task(location_id=location_id, task_type_id=type_ids[t.task_type], reminder=t.reminder,
-                              user_id=t.user_id, assigned_to=ASSIGNEE_ID, description=t.description)
+    run(arbox, date.today(), arbox.user_memberships(), types, apply=args.apply, quiet=args.quiet)
 
 
 if __name__ == "__main__":

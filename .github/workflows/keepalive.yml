@@ -1,8 +1,8 @@
-name: Keep hourly refresh active
+name: Keep nightly refresh active
 
 # GitHub pauses scheduled workflows in a public repository after 60 days without a commit.
 # Once a week this checks the date of the last commit; if it is older than 45 days, it adds an
-# empty commit, so the hourly dashboard refresh (and this workflow) never get paused.
+# empty commit, so the nightly dashboard refresh (and this workflow) never get paused.
 # Worst case between commits: 45 days + 1 week = 52 days, safely under 60.
 
 on:

@@ -6,7 +6,7 @@ All data is embedded in the file (no API key, no server). The page is pre-render
 still shows the data where JavaScript doesn't run (e.g. some phone file previews); tabs, filters,
 search and the editable WhatsApp messages work when it's opened in a normal browser.
 
-Usage:  python generate_dashboard.py
+Usage:  python generate_dashboard.py   (the scheduled run uses refresh.py, which also creates the tasks)
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
+import attendance_history
 from arbox_client import ArboxClient
 
 ABSENCE_MESSAGE = "היי {שם}, מתגעגעות אלייך בסטודיו 🙂 נשמח לראות אותך בשיעור השבוע!"
@@ -72,7 +73,8 @@ def fetch_bookings(arbox: ArboxClient, start: date, end: date) -> list[dict]:
     return rows
 
 
-def collect(arbox: ArboxClient, today: date, bookings: list[dict]) -> tuple[list[dict], list[dict], str, int]:
+def collect(arbox: ArboxClient, today: date, bookings: list[dict],
+            memberships: list[dict]) -> tuple[list[dict], list[dict], str, int]:
     """Returns (absent members, active members, location name, how many came today)."""
     active = arbox.report("activeMembersReport")
     absent = {
@@ -93,6 +95,9 @@ def collect(arbox: ArboxClient, today: date, bookings: list[dict]) -> tuple[list
         if uid not in latest_booking or b["date"] > latest_booking[uid]["date"]:
             latest_booking[uid] = b
 
+    # Bookings cover about a month, so clients away for longer fall back to their newest membership.
+    newest = {m["user_id"]: m for m in sorted(memberships, key=lambda m: m.get("created_at") or "")}
+
     members = []
     came_today = 0
     for m in active:
@@ -102,7 +107,7 @@ def collect(arbox: ArboxClient, today: date, bookings: list[dict]) -> tuple[list
             came_today += 1
             continue
         last = (a.get("last_seen") or "")[:10] or None
-        membership = a.get("membership_name") or (latest_booking.get(uid) or {}).get("membership_type_name") or ""
+        membership = a.get("membership_name") or (latest_booking.get(uid) or newest.get(uid) or {}).get("membership_type_name") or ""
         members.append({
             "id": uid,
             "name": clean(m.get("full_name") or a.get("full_name")),
@@ -1226,30 +1231,65 @@ TEMPLATE = """<!DOCTYPE html>
 """
 
 
-def main() -> None:
-    today = date.today()
-    arbox = ArboxClient()
-    start = min(today - timedelta(days=30), MONTHLY_FROM)  # 30 days are needed for the absence tab
-    bookings = fetch_bookings(arbox, start, today)
-    sessions = arbox.schedule(start, today)
+def held_classes(arbox: ArboxClient, today: date) -> tuple[list[dict], list[dict]]:
+    """Every class held since MONTHLY_FROM, and the bookings of the last 30 days (or more).
 
-    members, active, location, came_today = collect(arbox, today, bookings)
-    users = arbox.users()
-    tasks = open_tasks(
-        arbox.tasks(today - timedelta(days=TASKS_LOOKBACK_DAYS), today + timedelta(days=TASKS_AHEAD_DAYS)),
-        users, today,
-    )
-    joins = join_leave(arbox.user_memberships(), {t["membership_type_id"]: t for t in arbox.membership_types()},
-                       users, today)
-    held = merge_sessions(sessions, bookings, today)
-    monthly = monthly_attendance(held, today)
+    Finished months come from the saved history. Only the last 30 days are downloaded, plus any
+    finished month that isn't saved yet (all of them on the first run, one at each month's end).
+    """
+    finished = attendance_history.finished_months(MONTHLY_FROM, today)
+    saved = attendance_history.load(arbox.api_key)
+    missing = [m for m in finished if m not in saved]
+    start = today - timedelta(days=30)  # 30 days are needed for the absence tab
+    if missing:
+        start = min(start, date.fromisoformat(f"{missing[0]}-01"))
+    bookings = fetch_bookings(arbox, start, today)
+    fresh = merge_sessions(arbox.schedule(start, today), bookings, today)
+
+    for month in missing:
+        saved[month] = [c for c in fresh if f"{c['date']:%Y-%m}" == month]
+    if missing:
+        attendance_history.save({m: saved[m] for m in finished}, arbox.api_key)
+    print(f"Attendance: {len(finished) - len(missing)} finished months from history, {len(missing)} downloaded")
+    this_month = [c for c in fresh if c["date"] >= today.replace(day=1)]
+    return [c for m in finished for c in saved[m]] + this_month, bookings
+
+
+def client_directory(memberships: list[dict], active: list[dict]) -> list[dict]:
+    """Name and phone per client, from data already downloaded (the full users list is 13 more requests)."""
+    people = {m["user_id"]: {k: m.get(k) for k in ("user_id", "full_name", "phone")} for m in memberships}
+    for a in active:  # memberships have no separate first name; for former clients it's the name's first word
+        person = people.setdefault(a["user_id"], {k: a.get(k) for k in ("user_id", "full_name", "phone")})
+        person["first_name"] = a.get("first_name")
+    return list(people.values())
+
+
+def build(arbox: ArboxClient, today: date, memberships: list[dict], types: dict, tasks: list[dict]) -> None:
+    """Writes output/dashboard.html. Prints counts only, no client details."""
+    classes, bookings = held_classes(arbox, today)
+    members, active, location, came_today = collect(arbox, today, bookings, memberships)
+    users = client_directory(memberships, active)
+    first, last = today - timedelta(days=TASKS_LOOKBACK_DAYS), today + timedelta(days=TASKS_AHEAD_DAYS)
+    shown = [t for t in tasks if first.isoformat() <= t["reminder_time"][:10] <= last.isoformat()]
+    joins = join_leave(memberships, types, users, today)
+    monthly = monthly_attendance(classes, today)
 
     out = Path("output")
     out.mkdir(exist_ok=True)
     path = out / "dashboard.html"
-    path.write_text(render(members, active, monthly, tasks, joins, location, today, datetime.now()), encoding="utf-8")
+    path.write_text(render(members, active, monthly, open_tasks(shown, users, today), joins, location, today,
+                           datetime.now()), encoding="utf-8")
     print(f"{len(members)} members not seen today, {came_today} came today, "
-          f"{len(monthly['types'])} class types / {len(monthly['slots'])} recurring classes -> {path.resolve()}")
+          f"{len(monthly['types'])} class types / {len(monthly['slots'])} recurring classes -> {path}")
+
+
+def main() -> None:
+    today = date.today()
+    arbox = ArboxClient()
+    types = {t["membership_type_id"]: t for t in arbox.membership_types()}
+    tasks = arbox.tasks(today - timedelta(days=TASKS_LOOKBACK_DAYS), today + timedelta(days=TASKS_AHEAD_DAYS))
+    build(arbox, today, arbox.user_memberships(), types, tasks)
+    print(f"Arbox requests in this run: {arbox.requests_made}")
 
 
 if __name__ == "__main__":

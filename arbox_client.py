@@ -26,6 +26,7 @@ class ArboxClient:
         if not self.api_key:
             raise ArboxError("ARBOX_API_KEY is missing (put it in .env)")
         self.timeout = timeout
+        self.requests_made = 0  # Arbox limits the number of requests, so runs report how many they used
         self.session = requests.Session()
         self.session.headers.update({"apiKey": self.api_key, "Accept": "application/json"})
 
@@ -33,6 +34,7 @@ class ArboxClient:
         return self._request("GET", path, params=params)
 
     def _request(self, method: str, path: str, **kwargs: Any) -> dict:
+        self.requests_made += 1
         r = self.session.request(method, f"{BASE_URL}/{path.lstrip('/')}", timeout=self.timeout, **kwargs)
         try:
             body = r.json()

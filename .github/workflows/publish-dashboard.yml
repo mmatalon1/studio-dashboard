@@ -2,8 +2,10 @@ name: Publish dashboard
 
 on:
   schedule:
-    # Every hour 04:00–20:00 UTC = roughly 06:00–22:00 (winter) / 07:00–23:00 (summer) Israel time.
-    - cron: "0 4-20 * * *"
+    # Once a night: 00:17 Israel time in winter, 01:17 in summer. Just after midnight, so yesterday's leads
+    # get their 09:00 task even when GitHub starts the run hours late (it often does).
+    # Each run makes about 70 requests to Arbox, which limits how many the studio may make.
+    - cron: "17 22 * * *"
   workflow_dispatch: # "Run workflow" button for an immediate refresh
   push:
     branches: [main]
@@ -32,18 +34,22 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      # Creates renewal / lead / trial follow-up tasks in Arbox (assigned to Shiran). Never twice:
-      # existing tasks are checked first. --quiet: counts only, no client names in the public logs.
-      - name: Create follow-up tasks in Arbox
-        env:
-          ARBOX_API_KEY: ${{ secrets.ARBOX_API_KEY }}
-        run: python create_tasks.py --apply --quiet
+      # Class attendance of finished months, encrypted, so it isn't downloaded from Arbox on every run.
+      # A new month has a new key: the run then starts from last month's file and adds the month that ended.
+      - id: month
+        run: echo "month=$(date +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: output/attendance_history.enc
+          key: attendance-history-v1-${{ steps.month.outputs.month }}
+          restore-keys: attendance-history-v1-
 
-      # The repository is public, so nothing about clients may reach the logs: output is discarded.
-      - name: Build dashboard from Arbox
+      # Creates renewal / lead / trial follow-up tasks in Arbox (assigned to Shiran), never twice, and
+      # builds the dashboard. Prints counts only: the logs are public, so no client names may reach them.
+      - name: Create tasks and build dashboard from Arbox
         env:
           ARBOX_API_KEY: ${{ secrets.ARBOX_API_KEY }}
-        run: python generate_dashboard.py > /dev/null
+        run: python refresh.py --apply
 
       # Only the encrypted page is published; the plain one never leaves this runner.
       - name: Encrypt with password
